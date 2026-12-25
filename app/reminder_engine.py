@@ -1,0 +1,225 @@
+"""定时提醒引擎：从数据库读取健康提醒类型，动态调度。
+
+- 提醒类型从 reminders 表读取（可增删改，删到 0 个也允许）。
+- 每个提醒有独立倒计时；到达提醒时间 → 触发弹窗。
+- 弹窗 3 秒后自动关闭（由 UI 层控制）。
+- 用户未点「已完成」→ 每 3 分钟重新弹出一次提醒。
+- 用户点「已完成」→ 重置该提醒下次时间 = now + interval。
+- 支持提醒音（由 UI 层根据 sound_enabled 设置播放）。
+"""
+
+import datetime
+
+from PySide6.QtCore import QObject, QTimer, Signal
+
+from . import storage
+
+REPOP_INTERVAL_SECONDS = 180
+
+
+class ReminderEngine(QObject):
+    reminders_due = Signal(list)
+    global_pause_changed = Signal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._next = {}
+        self._start = {}
+        self._repop = {}
+        self._paused = {}
+        self._pause_remaining = {}
+        self._manual_all_paused = False
+        self._global_pause_remaining = {}
+        self._last_global_paused = False
+        self._last_all_paused = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    def set_manual_all_paused(self, paused: bool):
+        """手动设置「全部暂停」开关。"""
+        if self._manual_all_paused == paused:
+            return
+        self._manual_all_paused = paused
+        self._sync_global_pause()
+        self.global_pause_changed.emit(self.is_globally_paused())
+
+    def is_manual_all_paused(self) -> bool:
+        return self._manual_all_paused
+
+    def is_schedule_paused(self) -> bool:
+        """当前是否因「不在启用时间段内」而应暂停（启用时间段功能时才生效）。"""
+        s = storage.get_settings()
+        if not s.get('reminder_schedule_enabled', False):
+            return False
+        now = datetime.datetime.now()
+        cur_min = now.hour * 60 + now.minute
+        start = s.get('reminder_start_min', 570)
+        end = s.get('reminder_end_min', 1290)
+        if start <= end:
+            return not (start <= cur_min < end)
+        return not (cur_min >= start or cur_min < end)
+
+    def is_globally_paused(self) -> bool:
+        """是否全局暂停（手动暂停 或 时间段外），任一为真即全局暂停。"""
+        return self._manual_all_paused or self.is_schedule_paused()
+
+    def is_all_individually_paused(self) -> bool:
+        """是否所有提醒都处于「单条暂停」状态（用于图标变红提示）。
+
+        只有当存在至少一条提醒、且每一条都被逐条暂停时返回 True。
+        与 is_globally_paused() 相互独立，不改变倒计时冻结语义。
+        """
+        reminders = storage.list_reminders()
+        if not reminders:
+            return False
+        return all(self.is_paused(r['id']) for r in reminders)
+
+    def has_any_pause(self) -> bool:
+        """是否存在任何形式的暂停（全局暂停 或 全部单条暂停）。用于驱动图标红绿切换。"""
+        return self.is_globally_paused() or self.is_all_individually_paused()
+
+    def _sync_global_pause(self):
+        """全局暂停状态切换时，冻结/恢复所有提醒的倒计时。
+
+        进入全局暂停：记录每条提醒当前剩余秒数（冻结）。
+        退出全局暂停：用记录的剩余秒数重建 _next（从剩余时间继续走）。
+        保证「暂停时读秒停止、恢复后继续」的语义，与单条暂停一致。
+        """
+        paused = self.is_globally_paused()
+        if paused and not self._last_global_paused:
+            self._global_pause_remaining = {}
+            for rid in list(self._next.keys()):
+                remaining = max(0, int((self._next[rid] - datetime.datetime.now()).total_seconds()))
+                self._global_pause_remaining[rid] = remaining
+        elif not paused and self._last_global_paused:
+            now = datetime.datetime.now()
+            for rid, remaining in self._global_pause_remaining.items():
+                if rid in self._next:
+                    self._next[rid] = now + datetime.timedelta(seconds=remaining)
+            self._global_pause_remaining = {}
+        self._last_global_paused = paused
+
+    def remaining_seconds(self, rid: str) -> int:
+        """返回某提醒的剩余秒数（负数表示已到期）。"""
+        if rid not in self._next:
+            return 0
+        if self.is_paused(rid):
+            return self._pause_remaining.get(rid, 0)
+        if self.is_globally_paused():
+            return self._global_pause_remaining.get(rid, 0)
+        delta = (self._next[rid] - datetime.datetime.now()).total_seconds()
+        return int(delta)
+
+    def is_due(self, rid: str) -> bool:
+        return self.remaining_seconds(rid) <= 0
+
+    def is_paused(self, rid: str) -> bool:
+        return rid in self._paused
+
+    def pause(self, rid: str):
+        """暂停某提醒：冻结剩余时间，停止倒计时与重弹。"""
+        if rid not in self._next or rid in self._paused:
+            return
+        remaining = max(0, int((self._next[rid] - datetime.datetime.now()).total_seconds()))
+        self._pause_remaining[rid] = remaining
+        self._paused[rid] = datetime.datetime.now()
+        self._check_all_paused_flip()
+
+    def resume(self, rid: str):
+        """恢复某提醒：从冻结的剩余时间继续倒计时。"""
+        if rid not in self._paused:
+            return
+        remaining = self._pause_remaining.pop(rid, 0)
+        self._paused.pop(rid, None)
+        self._next[rid] = datetime.datetime.now() + datetime.timedelta(seconds=remaining)
+        self._repop.pop(rid, None)
+        self._check_all_paused_flip()
+
+    def reset(self, rid: str):
+        """点「已完成」后调用：重置该提醒下次时间，停止重弹。"""
+        r = next((x for x in storage.list_reminders() if x['id'] == rid), None)
+        if r is None:
+            return
+        now = datetime.datetime.now()
+        self._next[rid] = now + datetime.timedelta(minutes=r['interval_min'])
+        self._start[rid] = now
+        self._repop.pop(rid, None)
+        self._paused.pop(rid, None)
+        self._pause_remaining.pop(rid, None)
+        self._check_all_paused_flip()
+
+    def remove(self, rid: str):
+        """删除提醒后调用：从内存计时器中移除，避免残留。"""
+        self._next.pop(rid, None)
+        self._start.pop(rid, None)
+        self._repop.pop(rid, None)
+        self._paused.pop(rid, None)
+        self._pause_remaining.pop(rid, None)
+        self._check_all_paused_flip()
+
+    def _check_all_paused_flip(self):
+        """检测「全部单条暂停」状态是否翻转，翻转时驱动图标变色。"""
+        all_paused = self.is_all_individually_paused()
+        if all_paused != self._last_all_paused:
+            self._last_all_paused = all_paused
+            self.global_pause_changed.emit(self.has_any_pause())
+
+    def _auto_resume_expired_pauses(self, now):
+        """单条暂停超过设定时长后自动恢复计时。
+
+        仅处理「单条暂停」（用户逐条点的暂停），不涉及全局暂停（总开关/时间段外）。
+        每次自动恢复后会触发 _check_all_paused_flip，若从「全部暂停」变为「有提醒在走」，
+        托盘图标会自动从红变绿。
+        """
+        minutes = storage.get_settings().get('pause_auto_resume_min', 60)
+        if minutes <= 0:
+            return
+        threshold = datetime.timedelta(minutes=minutes)
+        for rid in list(self._paused.keys()):
+            paused_at = self._paused[rid]
+            if now - paused_at >= threshold:
+                self.resume(rid)
+
+    def ensure_loaded(self):
+        """加载数据库中的提醒到内存计时器。"""
+        reminders = storage.list_reminders()
+        for r in reminders:
+            if r['id'] not in self._next:
+                self.reset(r['id'])
+
+    def _tick(self):
+        self.ensure_loaded()
+        now = datetime.datetime.now()
+        global_paused = self.is_globally_paused()
+        if global_paused != self._last_global_paused:
+            self._sync_global_pause()
+            self.global_pause_changed.emit(global_paused)
+        self._auto_resume_expired_pauses(now)
+        if self.is_globally_paused():
+            return
+        due_batch = []
+        for rid in list(self._next.keys()):
+            r = next((x for x in storage.list_reminders() if x['id'] == rid), None)
+            if r is None:
+                continue
+            if self.is_paused(rid):
+                continue
+            due = now >= self._next[rid]
+            if due:
+                repop_at = self._repop.get(rid)
+                if repop_at is None:
+                    self._repop[rid] = now + datetime.timedelta(seconds=REPOP_INTERVAL_SECONDS)
+                    due_batch.append((rid, r['label']))
+                    continue
+                if now >= repop_at:
+                    self._repop[rid] = now + datetime.timedelta(seconds=REPOP_INTERVAL_SECONDS)
+                    due_batch.append((rid, r['label']))
+                    continue
+            self._repop.pop(rid, None)
+        if due_batch:
+            self.reminders_due.emit(due_batch)
+
+    def on_completed(self, rid: str):
+        self.reset(rid)
