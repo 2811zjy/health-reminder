@@ -46,17 +46,20 @@ class App(QObject):
         storage.init_db()
         storage.set_setting('start_at_login', self._get_autostart())
 
+        self._popups = {}
+        self._quitting = False
         self.engine = ReminderEngine()
         self.engine.ensure_loaded()
         self.window = MainWindow(
             engine=self.engine,
             settings_changed=self._on_settings_changed,
             autostart_callback=self._set_autostart,
+            quit_callback=self._quit,
         )
         self.engine.reminders_due.connect(self._on_reminders_due)
         self.engine.global_pause_changed.connect(self._on_global_pause_changed)
+        self.engine.reminder_resolved.connect(self._on_reminder_resolved)
 
-        self._popups = {}
         self._setup_tray()
         self.window.show()
         self._on_global_pause_changed(self.engine.is_globally_paused())
@@ -94,8 +97,12 @@ class App(QObject):
     def _on_reminders_due(self, items):
         """items: [(rid, label), ...]，多个提醒同时到期时合并为一个弹窗。
 
-        弹窗按设置的时长自动关闭；未点「已完成」则由引擎每 3 分钟重发该信号重弹。
+        弹窗按设置的时长自动关闭；未点「已完成」则按「未响应重提延迟」设置（默认 5 分钟）重新提醒。
+        同一时间最多只保留一个提醒弹窗，避免窗口堆叠。
         """
+        if self._quitting or self.engine.is_globally_paused():
+            return
+        self._close_all_popups()
         s = storage.get_settings()
         duration = s.get('popup_duration_sec', 3)
         popup = ReminderPopup(items, duration_sec=duration)
@@ -107,11 +114,34 @@ class App(QObject):
         self._play_sound()
         self.window.refresh_all()
 
+    def _close_popup(self, popup):
+        """立即关闭单个提醒弹窗，并清理引用。"""
+        self._popups.pop(popup, None)
+        try:
+            popup.close_now()
+        except Exception:
+            try:
+                popup.close()
+            except Exception:
+                pass
+        popup.deleteLater()
+
+    def _close_all_popups(self):
+        for popup in list(self._popups.keys()):
+            self._close_popup(popup)
+
     def _on_popup_closed(self):
         """弹窗自动关闭后，清理引用。"""
         sender = self.sender()
         if sender in self._popups:
-            del self._popups[sender]
+            self._popups.pop(sender, None)
+            sender.deleteLater()
+
+    def _on_reminder_resolved(self, rid: str):
+        """提醒被暂停/完成/删除时，立即关闭包含该提醒的弹窗。"""
+        for popup, rids in list(self._popups.items()):
+            if rid in rids:
+                self._close_popup(popup)
 
     def _play_sound(self):
         s = storage.get_settings()
@@ -177,7 +207,9 @@ class App(QObject):
             winreg.CloseKey(key)
 
     def _on_global_pause_changed(self, paused: bool):
-        """全局暂停状态变化：切换托盘图标颜色（绿=正常，红=已暂停）。"""
+        """全局暂停状态变化：切换托盘图标颜色，并立即关闭已弹出的提醒框。"""
+        if paused:
+            self._close_all_popups()
         self.icon = self.icon_red if paused else self.icon_green
         self.app.setWindowIcon(self.icon)
         if self.tray is not None:
@@ -211,7 +243,24 @@ class App(QObject):
         self._notify('已恢复提醒', '所有提醒已恢复')
 
     def _quit(self):
-        self.tray.hide()
+        """彻底退出：停止所有计时器、关闭弹窗与托盘，然后退出事件循环。"""
+        if self._quitting:
+            return
+        self._quitting = True
+        try:
+            self.engine.stop()
+        except Exception:
+            pass
+        try:
+            self.window.shutdown()
+        except Exception:
+            pass
+        self._close_all_popups()
+        try:
+            self.tray.hide()
+        except Exception:
+            pass
+        self.app.exit(0)
         self.app.quit()
 
     def run(self):

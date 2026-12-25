@@ -66,6 +66,11 @@ class ReminderPopup(QFrame):
         self.closed_auto.emit()
         self.close()
 
+    def close_now(self):
+        """立即关闭并停止自动关闭计时器（暂停/完成/退出时使用）。"""
+        self._auto_close.stop()
+        self.close()
+
     def show_at_corner(self):
         from PySide6.QtGui import QGuiApplication
         screen = QGuiApplication.primaryScreen()

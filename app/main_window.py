@@ -183,11 +183,12 @@ class FlatSpinBox(QLineEdit):
 
 
 class MainWindow(QWidget):
-    def __init__(self, engine=None, settings_changed=None, autostart_callback=None, parent=None):
+    def __init__(self, engine=None, settings_changed=None, autostart_callback=None, quit_callback=None, parent=None):
         super().__init__(parent)
         self.engine = engine
         self._settings_changed = settings_changed
         self._autostart_callback = autostart_callback
+        self._quit_callback = quit_callback
         self.setWindowTitle(f'{APP_NAME} v{APP_VERSION}')
         self.resize(640, 680)
         self.setMinimumSize(560, 600)
@@ -794,6 +795,17 @@ class MainWindow(QWidget):
         self._refresh_reminder_page()
         self._refresh_tips_page()
         self._load_settings()
+
+    def shutdown(self):
+        """停止窗口内所有计时器（退出程序时调用）。"""
+        self._refresh_timer.stop()
+        self._breath_timer.stop()
+
+    def closeEvent(self, event):
+        """点击窗口关闭按钮时彻底退出程序，避免后台继续弹出提醒。"""
+        event.accept()
+        if self._quit_callback:
+            self._quit_callback()
 
     def goto_reminder_tab(self):
         self.tabs.setCurrentWidget(self.reminder_page)

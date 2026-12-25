@@ -3,7 +3,7 @@
 - 提醒类型从 reminders 表读取（可增删改，删到 0 个也允许）。
 - 每个提醒有独立倒计时；到达提醒时间 → 触发弹窗。
 - 弹窗 3 秒后自动关闭（由 UI 层控制）。
-- 用户未点「已完成」→ 每 3 分钟重新弹出一次提醒。
+- 用户未点「已完成」→ 按「未响应重提延迟」设置（默认 5 分钟）重新弹出一次提醒。
 - 用户点「已完成」→ 重置该提醒下次时间 = now + interval。
 - 支持提醒音（由 UI 层根据 sound_enabled 设置播放）。
 """
@@ -14,12 +14,13 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import storage
 
-REPOP_INTERVAL_SECONDS = 180
+REPOP_INTERVAL_SECONDS = 300
 
 
 class ReminderEngine(QObject):
     reminders_due = Signal(list)
     global_pause_changed = Signal(bool)
+    reminder_resolved = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -90,6 +91,7 @@ class ReminderEngine(QObject):
         paused = self.is_globally_paused()
         if paused and not self._last_global_paused:
             self._global_pause_remaining = {}
+            self._repop.clear()
             for rid in list(self._next.keys()):
                 remaining = max(0, int((self._next[rid] - datetime.datetime.now()).total_seconds()))
                 self._global_pause_remaining[rid] = remaining
@@ -125,7 +127,9 @@ class ReminderEngine(QObject):
         remaining = max(0, int((self._next[rid] - datetime.datetime.now()).total_seconds()))
         self._pause_remaining[rid] = remaining
         self._paused[rid] = datetime.datetime.now()
+        self._repop.pop(rid, None)
         self._check_all_paused_flip()
+        self.reminder_resolved.emit(rid)
 
     def resume(self, rid: str):
         """恢复某提醒：从冻结的剩余时间继续倒计时。"""
@@ -149,6 +153,7 @@ class ReminderEngine(QObject):
         self._paused.pop(rid, None)
         self._pause_remaining.pop(rid, None)
         self._check_all_paused_flip()
+        self.reminder_resolved.emit(rid)
 
     def remove(self, rid: str):
         """删除提醒后调用：从内存计时器中移除，避免残留。"""
@@ -158,6 +163,7 @@ class ReminderEngine(QObject):
         self._paused.pop(rid, None)
         self._pause_remaining.pop(rid, None)
         self._check_all_paused_flip()
+        self.reminder_resolved.emit(rid)
 
     def _check_all_paused_flip(self):
         """检测「全部单条暂停」状态是否翻转，翻转时驱动图标变色。"""
@@ -200,6 +206,11 @@ class ReminderEngine(QObject):
         if self.is_globally_paused():
             return
         due_batch = []
+        settings = storage.get_settings()
+        try:
+            repop_seconds = max(60, int(settings.get('remind_retry_min', 5)) * 60)
+        except Exception:
+            repop_seconds = REPOP_INTERVAL_SECONDS
         for rid in list(self._next.keys()):
             r = next((x for x in storage.list_reminders() if x['id'] == rid), None)
             if r is None:
@@ -210,16 +221,20 @@ class ReminderEngine(QObject):
             if due:
                 repop_at = self._repop.get(rid)
                 if repop_at is None:
-                    self._repop[rid] = now + datetime.timedelta(seconds=REPOP_INTERVAL_SECONDS)
+                    self._repop[rid] = now + datetime.timedelta(seconds=repop_seconds)
                     due_batch.append((rid, r['label']))
                     continue
                 if now >= repop_at:
-                    self._repop[rid] = now + datetime.timedelta(seconds=REPOP_INTERVAL_SECONDS)
+                    self._repop[rid] = now + datetime.timedelta(seconds=repop_seconds)
                     due_batch.append((rid, r['label']))
-                    continue
-            self._repop.pop(rid, None)
+            else:
+                self._repop.pop(rid, None)
         if due_batch:
             self.reminders_due.emit(due_batch)
 
     def on_completed(self, rid: str):
         self.reset(rid)
+
+    def stop(self):
+        """停止调度计时器（退出程序时调用）。"""
+        self._timer.stop()
