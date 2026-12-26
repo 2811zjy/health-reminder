@@ -4,7 +4,7 @@ import os
 import sys
 
 APP_NAME = '久坐健康提醒'
-APP_VERSION = '0.4.3'
+APP_VERSION = '0.4.4'
 APP_ID = 'health-reminder'
 
 if getattr(sys, 'frozen', False):

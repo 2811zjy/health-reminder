@@ -48,13 +48,14 @@ class App(QObject):
 
         self._popups = {}
         self._quitting = False
+        self._hidden_hint_shown = False
         self.engine = ReminderEngine()
         self.engine.ensure_loaded()
         self.window = MainWindow(
             engine=self.engine,
             settings_changed=self._on_settings_changed,
             autostart_callback=self._set_autostart,
-            quit_callback=self._quit,
+            hidden_callback=self._on_hidden_to_tray,
         )
         self.engine.reminders_due.connect(self._on_reminders_due)
         self.engine.global_pause_changed.connect(self._on_global_pause_changed)
@@ -123,6 +124,13 @@ class App(QObject):
         self.window.show()
         self.window.raise_()
         self.window.activateWindow()
+
+    def _on_hidden_to_tray(self):
+        """主窗口关闭按钮隐藏到托盘后，首次给出托盘驻留提示。"""
+        if self._hidden_hint_shown or self._quitting:
+            return
+        self._hidden_hint_shown = True
+        self._notify('已最小化到系统托盘', '提醒会继续运行；右键托盘图标选择「退出」才会真正退出')
 
     def _on_settings_changed(self):
         self.window.refresh_all()
