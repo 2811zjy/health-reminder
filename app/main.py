@@ -62,7 +62,7 @@ class App(QObject):
 
         self._setup_tray()
         self.window.show()
-        self._on_global_pause_changed(self.engine.is_globally_paused())
+        self._on_global_pause_changed(self.engine.has_any_pause())
 
     def _setup_tray(self):
         self.tray = QSystemTrayIcon(self.icon)
@@ -221,26 +221,26 @@ class App(QObject):
             self.act_toggle_pause.setText('恢复所有提醒' if paused else '暂停所有提醒')
 
     def _toggle_all_pause(self):
-        """手动「全部暂停/恢复」所有提醒。
+        """托盘「暂停所有提醒 / 恢复所有提醒」总开关。
 
-        若当前是「全部单条暂停」（用户逐条暂停导致），则恢复所有单条暂停的提醒；
-        否则切换手动总开关。
+        只要当前存在任何暂停（手动暂停、时间段外暂停或逐条暂停），点击恢复都会
+        把全部暂停原因解除；时间段外会临时忽略时间段限制，直到下一次进入时间段。
         """
-        if self.engine.is_all_individually_paused():
-            if not self.engine.is_manual_all_paused():
-                for r in storage.list_reminders():
-                    if self.engine.is_paused(r['id']):
-                        self.engine.resume(r['id'])
-                self.window.refresh_all()
+        if self.engine.has_any_pause():
+            self.engine.resume_all()
+            self.window.refresh_all()
+            until = self.engine.schedule_override_until()
+            if until is not None:
+                self._notify(
+                    '已临时恢复提醒',
+                    f'当前不在提醒时间段，已临时恢复至 {until.strftime("%H:%M")}',
+                )
+            else:
                 self._notify('已恢复提醒', '所有提醒已恢复')
-                return
-        paused = not self.engine.is_manual_all_paused()
-        self.engine.set_manual_all_paused(paused)
-        self.window.refresh_all()
-        if paused:
-            self._notify('已暂停所有提醒', '所有提醒已暂停，图标已变红。记得恢复哦')
             return
-        self._notify('已恢复提醒', '所有提醒已恢复')
+        self.engine.set_manual_all_paused(True)
+        self.window.refresh_all()
+        self._notify('已暂停所有提醒', '所有提醒已暂停，图标已变红。记得恢复哦')
 
     def _quit(self):
         """彻底退出：停止所有计时器、关闭弹窗与托盘，然后退出事件循环。"""

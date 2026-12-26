@@ -30,6 +30,7 @@ class ReminderEngine(QObject):
         self._paused = {}
         self._pause_remaining = {}
         self._manual_all_paused = False
+        self._schedule_override_until = None
         self._global_pause_remaining = {}
         self._last_global_paused = False
         self._last_all_paused = False
@@ -44,27 +45,86 @@ class ReminderEngine(QObject):
             return
         self._manual_all_paused = paused
         self._sync_global_pause()
-        self.global_pause_changed.emit(self.is_globally_paused())
+        self.global_pause_changed.emit(self.has_any_pause())
 
     def is_manual_all_paused(self) -> bool:
         return self._manual_all_paused
 
-    def is_schedule_paused(self) -> bool:
-        """当前是否因「不在启用时间段内」而应暂停（启用时间段功能时才生效）。"""
+    def _raw_schedule_paused(self, now=None) -> bool:
+        """严格按设置计算当前是否处于时间段外（不考虑临时恢复）。"""
         s = storage.get_settings()
         if not s.get('reminder_schedule_enabled', False):
             return False
-        now = datetime.datetime.now()
+        now = now or datetime.datetime.now()
         cur_min = now.hour * 60 + now.minute
-        start = s.get('reminder_start_min', 570)
-        end = s.get('reminder_end_min', 1290)
+        try:
+            start = int(s.get('reminder_start_min', 570))
+            end = int(s.get('reminder_end_min', 1290))
+        except (TypeError, ValueError):
+            return False
         if start <= end:
             return not (start <= cur_min < end)
         return not (cur_min >= start or cur_min < end)
 
+    def _next_schedule_start(self, now):
+        """返回下一次进入提醒时间段的时间点。"""
+        s = storage.get_settings()
+        try:
+            start = int(s.get('reminder_start_min', 570)) % 1440
+        except (TypeError, ValueError):
+            start = 570
+        h, m = divmod(start, 60)
+        candidate = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if candidate <= now:
+            candidate += datetime.timedelta(days=1)
+        return candidate
+
+    def schedule_override_until(self):
+        """返回临时忽略时间段限制的截止时间；未处于临时恢复时返回 None。"""
+        return self._schedule_override_until
+
+    def is_schedule_paused(self) -> bool:
+        """当前是否因「不在启用时间段内」而应暂停（启用时间段功能时才生效）。
+
+        用户手动点「恢复所有提醒」时允许临时忽略时间段限制，直到下一次进入
+        提醒时间段为止，避免时间段外点击恢复无效。
+        """
+        s = storage.get_settings()
+        if not s.get('reminder_schedule_enabled', False):
+            self._schedule_override_until = None
+            return False
+        now = datetime.datetime.now()
+        if self._schedule_override_until is not None:
+            if now < self._schedule_override_until:
+                return False
+            self._schedule_override_until = None
+        return self._raw_schedule_paused(now)
+
     def is_globally_paused(self) -> bool:
         """是否全局暂停（手动暂停 或 时间段外），任一为真即全局暂停。"""
         return self._manual_all_paused or self.is_schedule_paused()
+
+    def resume_all(self):
+        """清除所有可解除的暂停原因，强制恢复全部提醒。
+
+        - 关闭手动「全部暂停」；
+        - 若因时间段外暂停，临时忽略时间段限制，直到下一次进入提醒时间段；
+        - 恢复所有单条暂停的提醒。
+        """
+        now = datetime.datetime.now()
+        global_changed = False
+        if self._manual_all_paused:
+            self._manual_all_paused = False
+            global_changed = True
+        if self._raw_schedule_paused(now):
+            self._schedule_override_until = self._next_schedule_start(now)
+            global_changed = True
+        if global_changed:
+            self._sync_global_pause()
+        for rid in list(self._paused.keys()):
+            self.resume(rid)
+        if global_changed:
+            self.global_pause_changed.emit(self.has_any_pause())
 
     def is_all_individually_paused(self) -> bool:
         """是否所有提醒都处于「单条暂停」状态（用于图标变红提示）。
@@ -201,7 +261,7 @@ class ReminderEngine(QObject):
         global_paused = self.is_globally_paused()
         if global_paused != self._last_global_paused:
             self._sync_global_pause()
-            self.global_pause_changed.emit(global_paused)
+            self.global_pause_changed.emit(self.has_any_pause())
         self._auto_resume_expired_pauses(now)
         if self.is_globally_paused():
             return

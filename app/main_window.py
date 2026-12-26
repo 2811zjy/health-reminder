@@ -280,6 +280,24 @@ class MainWindow(QWidget):
         header.addWidget(self.add_reminder_btn)
         lay.addLayout(header)
 
+        self.pause_banner = QFrame()
+        self.pause_banner.setObjectName('pauseBanner')
+        self.pause_banner.setStyleSheet(
+            'QFrame#pauseBanner { background:#fff4e5; border:1px solid #ffd8a8; border-radius:12px; }'
+        )
+        banner_lay = QHBoxLayout(self.pause_banner)
+        banner_lay.setContentsMargins(14, 10, 12, 10)
+        banner_lay.setSpacing(10)
+        self.pause_banner_label = QLabel('')
+        self.pause_banner_label.setWordWrap(True)
+        self.pause_banner_label.setStyleSheet('font-size:13px; color:#8a4b00; background:transparent;')
+        banner_lay.addWidget(self.pause_banner_label, 1)
+        self.pause_resume_btn = _btn_small('恢复所有提醒')
+        self.pause_resume_btn.clicked.connect(self._on_resume_all_clicked)
+        banner_lay.addWidget(self.pause_resume_btn)
+        self.pause_banner.hide()
+        lay.addWidget(self.pause_banner)
+
         self.reminder_cards_box = QVBoxLayout()
         self.reminder_cards_box.setSpacing(10)
         lay.addLayout(self.reminder_cards_box)
@@ -303,8 +321,41 @@ class MainWindow(QWidget):
         outer.addWidget(scroll)
         return w
 
+    def _update_pause_banner(self):
+        """更新提醒页暂停横幅，保证全局暂停时在页面内也能一键恢复。"""
+        if not self.engine or not self.engine.has_any_pause():
+            self.pause_banner.hide()
+            return
+        if self.engine.is_schedule_paused() and not self.engine.is_manual_all_paused():
+            s = storage.get_settings()
+            try:
+                start = int(s.get('reminder_start_min', 570))
+                end = int(s.get('reminder_end_min', 1290))
+            except (TypeError, ValueError):
+                start, end = 570, 1290
+            sched = f'{start // 60:02d}:{start % 60:02d}–{end // 60:02d}:{end % 60:02d}'
+            self.pause_banner_label.setText(
+                f'当前不在提醒时间段（{sched}），已自动暂停。点击「临时恢复」可忽略时间段限制，'
+                f'直到下一次进入该时间段。'
+            )
+            self.pause_resume_btn.setText('临时恢复')
+        elif self.engine.is_manual_all_paused():
+            self.pause_banner_label.setText('已暂停所有提醒，点击右侧按钮即可恢复。')
+            self.pause_resume_btn.setText('恢复所有提醒')
+        else:
+            self.pause_banner_label.setText('所有提醒均已暂停，点击右侧按钮可一次性恢复。')
+            self.pause_resume_btn.setText('恢复全部')
+        self.pause_banner.show()
+
+    def _on_resume_all_clicked(self):
+        """提醒页横幅按钮：解除手动/时间段外/单条暂停并恢复提醒。"""
+        if self.engine:
+            self.engine.resume_all()
+        self._refresh_reminder_page()
+
     def _refresh_reminder_page(self):
         """重建提醒卡片列表（显示倒计时、管理操作与快捷完成）。"""
+        self._update_pause_banner()
         while self.reminder_cards_box.count():
             item = self.reminder_cards_box.takeAt(0)
             widget = item.widget()
@@ -701,7 +752,8 @@ class MainWindow(QWidget):
         sched_title = _section_title('提醒时间段（总开关）')
         sched_hint = QLabel(
             '启用后，仅在设定时间段内弹出提醒；时间段外自动暂停所有提醒，\n'
-            '托盘图标会变为红色提示。也可随时在托盘菜单手动暂停/恢复。'
+            '托盘图标会变为红色提示。到时间段外仍想使用时，可在提醒页点「临时恢复」，\n'
+            '或使用托盘菜单「恢复所有提醒」临时忽略时间段限制。'
         )
         sched_hint.setWordWrap(True)
         sched_hint.setStyleSheet(f'font-size:12px; color:{C_SUB};')
