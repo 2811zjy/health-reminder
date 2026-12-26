@@ -67,20 +67,53 @@ class App(QObject):
     def _setup_tray(self):
         self.tray = QSystemTrayIcon(self.icon)
         self.tray.setToolTip(f'{APP_NAME} v{APP_VERSION}')
-        menu = QMenu()
-        act_show = QAction('打开主界面', self.app)
-        act_show.triggered.connect(self._show_window)
+        self._tray_menu = QMenu()
+        self._tray_menu.aboutToShow.connect(self._rebuild_tray_menu)
+        self._act_show = QAction('打开主界面', self.app)
+        self._act_show.triggered.connect(self._show_window)
         self.act_toggle_pause = QAction('暂停所有提醒', self.app)
         self.act_toggle_pause.triggered.connect(self._toggle_all_pause)
-        act_quit = QAction('退出', self.app)
-        act_quit.triggered.connect(self._quit)
-        menu.addAction(act_show)
-        menu.addAction(self.act_toggle_pause)
-        menu.addSeparator()
-        menu.addAction(act_quit)
-        self.tray.setContextMenu(menu)
+        self._act_quit = QAction('退出', self.app)
+        self._act_quit.triggered.connect(self._quit)
+        self._rebuild_tray_menu()
+        self.tray.setContextMenu(self._tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+
+    def _due_reminders_for_quick_complete(self):
+        """返回当前已到期且未暂停的提醒，用于托盘右键菜单快捷完成。"""
+        if self._quitting or self.engine.is_globally_paused():
+            return []
+        result = []
+        for r in storage.list_reminders():
+            rid = r['id']
+            if self.engine.is_paused(rid):
+                continue
+            if self.engine.is_due(rid):
+                result.append(r)
+        return result
+
+    def _rebuild_tray_menu(self):
+        """每次弹出托盘菜单前重建：到期的提醒优先显示「完成」入口。"""
+        menu = self._tray_menu
+        menu.clear()
+        due = self._due_reminders_for_quick_complete()
+        if due:
+            for r in due:
+                act = QAction(f'✓ 完成：{r["label"]}', menu)
+                act.triggered.connect(lambda checked=False, rid=r['id']: self._complete_reminder(rid))
+                menu.addAction(act)
+            if len(due) > 1:
+                rids = [r['id'] for r in due]
+                act_all = QAction('✓ 全部完成', menu)
+                act_all.triggered.connect(lambda checked=False, x=rids: self._complete_reminders(x))
+                menu.addAction(act_all)
+            menu.addSeparator()
+        self.act_toggle_pause.setText('恢复所有提醒' if self.engine.has_any_pause() else '暂停所有提醒')
+        menu.addAction(self._act_show)
+        menu.addAction(self.act_toggle_pause)
+        menu.addSeparator()
+        menu.addAction(self._act_quit)
 
     def _on_tray_activated(self, reason):
         if reason == QSystemTrayIcon.Trigger:
@@ -107,10 +140,12 @@ class App(QObject):
         duration = s.get('popup_duration_sec', 3)
         popup = ReminderPopup(items, duration_sec=duration)
         popup.closed_auto.connect(self._on_popup_closed)
+        popup.completed.connect(self._complete_reminder)
+        popup.completed_all.connect(self._complete_reminders)
         self._popups[popup] = [rid for rid, _ in items]
         popup.show_at_corner()
         labels = '、'.join(label for _, label in items)
-        self._notify(f'该{labels}啦', '请到提醒界面点击「已完成」')
+        self._notify(f'该{labels}啦', '点击右下角提醒框的「已完成」，或右键托盘图标选择「完成」')
         self._play_sound()
         self.window.refresh_all()
 
@@ -151,6 +186,28 @@ class App(QObject):
             QApplication.beep()
         except Exception:
             return
+
+    def _complete_reminder(self, rid: str):
+        """完成单条提醒（弹窗按钮或托盘右键快捷完成共用）。"""
+        r = next((x for x in storage.list_reminders() if x['id'] == rid), None)
+        if r is None:
+            return
+        self.engine.on_completed(rid)
+        self.window.refresh_all()
+        self._notify('已完成', f'「{r["label"]}」已完成，已重新开始计时')
+
+    def _complete_reminders(self, rids):
+        """一次性完成多条提醒。"""
+        labels = []
+        for rid in list(rids):
+            r = next((x for x in storage.list_reminders() if x['id'] == rid), None)
+            if r is None:
+                continue
+            self.engine.on_completed(rid)
+            labels.append(r['label'])
+        if labels:
+            self.window.refresh_all()
+            self._notify('已完成', f'已完成：{"、".join(labels)}')
 
     def _notify(self, title, msg):
         self.tray.showMessage(title, msg, QSystemTrayIcon.Information, 8000)
