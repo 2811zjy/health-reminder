@@ -150,10 +150,11 @@ class App(QObject):
         popup.closed_auto.connect(self._on_popup_closed)
         popup.completed.connect(self._complete_reminder)
         popup.completed_all.connect(self._complete_reminders)
+        popup.snoozed.connect(self._snooze_reminders)
         self._popups[popup] = [rid for rid, _ in items]
         popup.show_at_corner()
         labels = '、'.join(label for _, label in items)
-        self._notify(f'该{labels}啦', '点击右下角提醒框的「已完成」，或右键托盘图标选择「完成」')
+        self._notify(f'该{labels}啦', '可直接在弹窗点「已完成」；想晚点再提醒就点「稍后提醒」')
         self._play_sound()
         self.window.refresh_all()
 
@@ -179,6 +180,23 @@ class App(QObject):
         if sender in self._popups:
             self._popups.pop(sender, None)
             sender.deleteLater()
+
+    def _snooze_reminders(self, rids):
+        """点击「稍后提醒」：立即收起弹窗，并按「未响应重提延迟」稍后再次提醒。"""
+        popup = self.sender()
+        try:
+            minutes = max(1, int(storage.get_settings().get('remind_retry_min', 5)))
+        except (TypeError, ValueError):
+            minutes = 5
+        self.engine.snooze(rids, minutes)
+        if popup in self._popups:
+            self._close_popup(popup)
+        else:
+            for p, prids in list(self._popups.items()):
+                if any(rid in prids for rid in rids):
+                    self._close_popup(p)
+        self.window.refresh_all()
+        self._notify('已稍后提醒', f'{minutes} 分钟后再次提醒')
 
     def _on_reminder_resolved(self, rid: str):
         """提醒被暂停/完成/删除时，立即关闭包含该提醒的弹窗。"""

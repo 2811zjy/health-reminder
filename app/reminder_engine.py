@@ -215,6 +215,25 @@ class ReminderEngine(QObject):
         self._check_all_paused_flip()
         self.reminder_resolved.emit(rid)
 
+    def snooze(self, rids, minutes=None):
+        """稍后提醒：立即结束本轮弹窗，并在指定分钟后重新提醒。
+
+        与「已完成」不同，不会重置提醒周期；只调整未响应重提时间。
+        未指定 minutes 时读取设置项「未响应重提延迟（分钟）」。
+        """
+        if isinstance(rids, str):
+            rids = [rids]
+        if minutes is None:
+            try:
+                minutes = int(storage.get_settings().get('remind_retry_min', 5))
+            except (TypeError, ValueError):
+                minutes = 5
+        minutes = max(1, minutes)
+        repop_at = datetime.datetime.now() + datetime.timedelta(minutes=minutes)
+        for rid in rids:
+            if rid in self._next:
+                self._repop[rid] = repop_at
+
     def remove(self, rid: str):
         """删除提醒后调用：从内存计时器中移除，避免残留。"""
         self._next.pop(rid, None)
