@@ -21,6 +21,7 @@ class ReminderEngine(QObject):
     reminders_due = Signal(list)
     global_pause_changed = Signal(bool)
     reminder_resolved = Signal(str)
+    auto_resumed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -30,6 +31,7 @@ class ReminderEngine(QObject):
         self._paused = {}
         self._pause_remaining = {}
         self._manual_all_paused = False
+        self._manual_all_paused_at = None
         self._schedule_override_until = None
         self._global_pause_remaining = {}
         self._last_global_paused = False
@@ -40,15 +42,27 @@ class ReminderEngine(QObject):
         self._timer.start()
 
     def set_manual_all_paused(self, paused: bool):
-        """手动设置「全部暂停」开关。"""
+        """手动设置「全部暂停」开关。
+
+        手动暂停会记录开始时间，超过「暂停所有提醒后自动恢复」设定的分钟数后
+        由 _tick 自动解除；单条提醒的暂停不受该设置影响，不会自动恢复。
+        """
         if self._manual_all_paused == paused:
             return
         self._manual_all_paused = paused
+        self._manual_all_paused_at = datetime.datetime.now() if paused else None
         self._sync_global_pause()
         self.global_pause_changed.emit(self.has_any_pause())
 
     def is_manual_all_paused(self) -> bool:
         return self._manual_all_paused
+
+    def manual_pause_auto_resume_minutes(self) -> int:
+        """返回手动「全部暂停」自动恢复的分钟数；<=0 表示不自动恢复。"""
+        try:
+            return int(storage.get_settings().get('pause_auto_resume_min', 60))
+        except (TypeError, ValueError):
+            return 60
 
     def _raw_schedule_paused(self, now=None) -> bool:
         """严格按设置计算当前是否处于时间段外（不考虑临时恢复）。"""
@@ -115,6 +129,7 @@ class ReminderEngine(QObject):
         global_changed = False
         if self._manual_all_paused:
             self._manual_all_paused = False
+            self._manual_all_paused_at = None
             global_changed = True
         if self._raw_schedule_paused(now):
             self._schedule_override_until = self._next_schedule_start(now)
@@ -251,21 +266,21 @@ class ReminderEngine(QObject):
             self._last_all_paused = all_paused
             self.global_pause_changed.emit(self.has_any_pause())
 
-    def _auto_resume_expired_pauses(self, now):
-        """单条暂停超过设定时长后自动恢复计时。
+    def _auto_resume_expired_manual_pause(self, now) -> bool:
+        """手动「暂停所有提醒」超过设定分钟数后自动解除全局暂停。
 
-        仅处理「单条暂停」（用户逐条点的暂停），不涉及全局暂停（总开关/时间段外）。
-        每次自动恢复后会触发 _check_all_paused_flip，若从「全部暂停」变为「有提醒在走」，
-        托盘图标会自动从红变绿。
+        只解除手动全局暂停；逐条暂停的提醒不会自动恢复，时间段外暂停仍由时间段控制。
         """
-        minutes = storage.get_settings().get('pause_auto_resume_min', 60)
+        if not self._manual_all_paused or self._manual_all_paused_at is None:
+            return False
+        minutes = self.manual_pause_auto_resume_minutes()
         if minutes <= 0:
-            return
-        threshold = datetime.timedelta(minutes=minutes)
-        for rid in list(self._paused.keys()):
-            paused_at = self._paused[rid]
-            if now - paused_at >= threshold:
-                self.resume(rid)
+            return False
+        if now - self._manual_all_paused_at >= datetime.timedelta(minutes=minutes):
+            self._manual_all_paused = False
+            self._manual_all_paused_at = None
+            return True
+        return False
 
     def ensure_loaded(self):
         """加载数据库中的提醒到内存计时器。"""
@@ -277,11 +292,13 @@ class ReminderEngine(QObject):
     def _tick(self):
         self.ensure_loaded()
         now = datetime.datetime.now()
+        auto_resumed = self._auto_resume_expired_manual_pause(now)
         global_paused = self.is_globally_paused()
         if global_paused != self._last_global_paused:
             self._sync_global_pause()
             self.global_pause_changed.emit(self.has_any_pause())
-        self._auto_resume_expired_pauses(now)
+        if auto_resumed:
+            self.auto_resumed.emit()
         if self.is_globally_paused():
             return
         due_batch = []

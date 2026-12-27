@@ -60,6 +60,7 @@ class App(QObject):
         self.engine.reminders_due.connect(self._on_reminders_due)
         self.engine.global_pause_changed.connect(self._on_global_pause_changed)
         self.engine.reminder_resolved.connect(self._on_reminder_resolved)
+        self.engine.auto_resumed.connect(self._on_auto_resumed)
 
         self._setup_tray()
         self.window.show()
@@ -323,7 +324,21 @@ class App(QObject):
             return
         self.engine.set_manual_all_paused(True)
         self.window.refresh_all()
-        self._notify('已暂停所有提醒', '所有提醒已暂停，图标已变红。记得恢复哦')
+        minutes = self.engine.manual_pause_auto_resume_minutes()
+        if minutes > 0:
+            self._notify('已暂停所有提醒', f'所有提醒已暂停，{minutes} 分钟后自动恢复')
+        else:
+            self._notify('已暂停所有提醒', '所有提醒已暂停，图标已变红。记得恢复哦')
+
+    def _on_auto_resumed(self):
+        """手动「暂停所有提醒」到点自动恢复后刷新界面并提示。"""
+        self.window.refresh_all()
+        if self.engine.is_globally_paused():
+            self._notify('暂停计时已结束', '当前不在提醒时间段，仍保持暂停')
+        elif self.engine.has_any_pause():
+            self._notify('已自动恢复提醒', '暂停时间已到；仍有提醒处于单独暂停')
+        else:
+            self._notify('已自动恢复提醒', '暂停时间已到，所有提醒已恢复')
 
     def _quit(self):
         """彻底退出：停止所有计时器、关闭弹窗与托盘，然后退出事件循环。"""

@@ -340,7 +340,13 @@ class MainWindow(QWidget):
             )
             self.pause_resume_btn.setText('临时恢复')
         elif self.engine.is_manual_all_paused():
-            self.pause_banner_label.setText('已暂停所有提醒，点击右侧按钮即可恢复。')
+            minutes = self.engine.manual_pause_auto_resume_minutes()
+            if minutes > 0:
+                self.pause_banner_label.setText(
+                    f'已暂停所有提醒，将在 {minutes} 分钟后自动恢复；点击右侧按钮可立即恢复。'
+                )
+            else:
+                self.pause_banner_label.setText('已暂停所有提醒，点击右侧按钮即可恢复。')
             self.pause_resume_btn.setText('恢复所有提醒')
         else:
             self.pause_banner_label.setText('所有提醒均已暂停，点击右侧按钮可一次性恢复。')
@@ -738,7 +744,7 @@ class MainWindow(QWidget):
         self.sp_retry = self._mk_spin(1, 60)
         form.addRow('未响应重提延迟（分钟）', self.sp_retry)
         self.sp_pause_resume = self._mk_spin(1, 720)
-        form.addRow('暂停后自动恢复（分钟）', self.sp_pause_resume)
+        form.addRow('暂停所有提醒后自动恢复（分钟）', self.sp_pause_resume)
         self.sp_rotate = self._mk_spin(1, 24)
         form.addRow('健康小提示轮换间隔（小时）', self.sp_rotate)
         self.sp_popup_duration = self._mk_spin(1, 60)
